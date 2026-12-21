@@ -126,10 +126,35 @@ def run(cmd, cwd=None):
     return r
 
 
+def ensure_ffmpeg():
+    """Make sure `ffmpeg` and `ffprobe` can be found, using static-ffmpeg if needed.
+
+    If both programs are already on your PATH (for example from Homebrew),
+    nothing happens. Otherwise, if the optional `static-ffmpeg` Python package
+    is installed (`pip install static-ffmpeg`), ask it to add its own copies
+    to PATH for this run. The first time, it downloads them (about 40 MB).
+    This lets you run the script without Homebrew or admin rights.
+    """
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return
+    try:
+        import static_ffmpeg
+    except ImportError:
+        return          # not installed: need_tool() will print the install help
+    print("ffmpeg not found on PATH; using the copy from static-ffmpeg "
+          "(first run downloads it, please wait)...")
+    try:
+        static_ffmpeg.add_paths()
+    except Exception as e:   # e.g. no internet connection during the first-run download
+        sys.exit(f"ERROR: static-ffmpeg could not download ffmpeg ({e}).\n"
+                 "Check your internet connection and try again, or install ffmpeg another way (see README).")
+
+
 def need_tool(name):
     """Stop the script with a friendly message if `name` (e.g. ffmpeg) isn't installed."""
     if shutil.which(name) is None:
-        sys.exit(f"ERROR: '{name}' not found on PATH. Install ffmpeg (e.g. `brew install ffmpeg`).")
+        sys.exit(f"ERROR: '{name}' not found. Install ffmpeg with `brew install ffmpeg`, "
+                 "or without Homebrew run `pip install static-ffmpeg` (see README).")
 
 
 def has_vidstab():
@@ -693,6 +718,7 @@ def main():
     ap.add_argument("--font", help="path to a .ttf/.otf bold font")
     args = ap.parse_args()
 
+    ensure_ffmpeg()
     need_tool("ffmpeg"); need_tool("ffprobe")
     files = collect_inputs(args.input, args.recursive)
     if not files:
