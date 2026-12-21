@@ -22,6 +22,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from tiktok_text_videos import ensure_ffmpeg, need_tool   # shared ffmpeg lookup
+
 W, H, FPS, SECONDS = 1280, 720, 30, 12
 OUT = Path("test_input") / "This is your sign to stop doing the most.mp4"
 
@@ -43,6 +45,9 @@ def make_texture(seed):
 
 
 def main():
+    # Find ffmpeg (falls back to the static-ffmpeg package if Homebrew's isn't installed).
+    ensure_ffmpeg()
+    need_tool("ffmpeg")
     OUT.parent.mkdir(exist_ok=True)
     scene_a, scene_b = make_texture(1), make_texture(2)
 

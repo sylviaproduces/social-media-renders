@@ -64,7 +64,8 @@ Already cloned on another computer? Run `git pull` (and the `git checkout` line 
 
 ### 2. Install ffmpeg
 
-- **Mac:** `brew install ffmpeg` (install Homebrew first from https://brew.sh if you don't have it)
+- **Mac, with Homebrew:** `brew install ffmpeg` (install Homebrew first from https://brew.sh if you don't have it)
+- **Mac, without Homebrew (or any OS, no admin rights needed):** skip this step and do step 3 first, then run `pip install static-ffmpeg`. The scripts find it automatically: if ffmpeg isn't already on your PATH, they use the copy from `static-ffmpeg`. The first run downloads about 40 MB, so you need an internet connection that one time. (No separate PATH setup is needed. You don't have to run anything else for it.)
 - **Windows:** `winget install Gyan.FFmpeg` (or download from https://www.gyan.dev/ffmpeg/builds/ and add its `bin` folder to PATH)
 - **Linux (Debian/Ubuntu):** `sudo apt install ffmpeg`
 
@@ -207,7 +208,8 @@ Settings you may want to change are at the top of the script: `DURATION`, `FPS`,
 
 | Problem | Fix |
 |---|---|
-| `ffmpeg not found on PATH` | Install ffmpeg (see above), then open a **new** terminal window |
+| `No such file or directory: 'ffmpeg'` or `'ffmpeg' not found` | ffmpeg isn't installed where the scripts can see it. Install it (see above). If you used `pip install static-ffmpeg`, make sure you have pulled the latest code (`git pull`), since older versions of the scripts didn't use it automatically |
+| `static-ffmpeg could not download ffmpeg` | Check your internet connection (the first run downloads ffmpeg) and run the command again |
 | `no bold font found` | Pass a font: `--font "/path/to/font.ttf"` |
 | `ModuleNotFoundError: cv2` (or `PIL`, `numpy`) | Activate the virtual environment (`source .venv/bin/activate`), then `pip install -r requirements.txt` |
 | Output looks the same after I replaced a clip | Add `--refresh` (the old stabilized clip was cached) and `--force` |
