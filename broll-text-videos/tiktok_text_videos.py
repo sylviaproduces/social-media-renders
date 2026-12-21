@@ -96,6 +96,12 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 ]
 
+# Largest font size (in pixels, on the 1080-wide canvas) the text may use for each
+# --text-size choice. The script still shrinks the text further if it won't fit
+# the safe zone, so these are ceilings, not exact sizes. "large" is the default.
+TEXT_SIZES = {"large": 112, "medium": 84, "small": 64}
+MIN_FONT_SIZE = 36        # never go smaller than this (unreadable on a phone)
+
 # black-on-white style: a line whose white strip is at least this fraction of the
 # widest line's strip is stretched to the full block width, so nearly-equal lines
 # form one clean straight edge. Only clearly shorter lines (like a short last
@@ -539,10 +545,11 @@ def balanced_wrap(draw, text, font, max_w, stroke):
     return wrap_lines(draw, text, font, hi, stroke)
 
 
-def layout(text, style, font_path, max_w, max_h):
+def layout(text, style, font_path, max_w, max_h, max_size=112):
     """Choose the biggest font size at which the text fits the allowed area.
 
-    Tries sizes from 112 px down to 36 px (in steps of 2). For each size it
+    Tries sizes from `max_size` px (the --text-size ceiling) down to 36 px
+    (in steps of 2). For each size it
     wraps the text and measures the block; the first size whose block fits
     within `max_w` x `max_h` wins. Style-specific spacing:
       * white-outline : an outline `stroke` thickness, tight line spacing
@@ -552,7 +559,7 @@ def layout(text, style, font_path, max_w, max_h):
     """
     probe_img = Image.new("RGBA", (10, 10))       # throwaway canvas just for measuring text
     d = ImageDraw.Draw(probe_img)
-    for size in range(112, 35, -2):
+    for size in range(max(max_size, MIN_FONT_SIZE), MIN_FONT_SIZE - 1, -2):
         font = ImageFont.truetype(font_path, size)
         if style == "white-outline":
             stroke = max(3, round(size * 0.11))   # outline grows with the font size
@@ -628,11 +635,11 @@ def label_shape_alpha(line_widths, cx, top, line_h, radius):
     return full
 
 
-def render_overlay(text, style, position, safe, font_path, out_png):
+def render_overlay(text, style, position, safe, font_path, out_png, max_size=112):
     """Draw the text onto a transparent 1080x1920 PNG and save it to `out_png`.
 
     1. Work out the allowed area from the safe zone (`safe`).
-    2. Use layout() to get font size + line breaks.
+    2. Use layout() to get font size + line breaks (`max_size` = biggest font allowed).
     3. Place the block vertically: aim its centre at the `position` preset
        (top / center / lower), then push it back inside the safe zone if needed.
     4. Draw each line, horizontally centred on the screen:
@@ -643,7 +650,7 @@ def render_overlay(text, style, position, safe, font_path, out_png):
     z = SAFE_ZONES[safe]
     max_w = W - z["left"] - z["right"]                  # widest the text may be
     max_h = min(760, H - z["top"] - z["bottom"])        # tallest the text block may be
-    L = layout(text, style, font_path, max_w, max_h)
+    L = layout(text, style, font_path, max_w, max_h, max_size)
 
     # Vertical placement, clamped so the block stays inside the safe zone.
     cy = POSITION_CENTER_Y[position]
@@ -696,6 +703,20 @@ def burn_text(clip, overlay_png, out_path):
 # ============================================================================
 # MAIN PROGRAM
 # ============================================================================
+def parse_text_size(value):
+    """Turn the --text-size value into a maximum font size in pixels.
+
+    Accepts a name from TEXT_SIZES (small / medium / large) or a plain number
+    such as "70". Exits with a clear message for anything else.
+    """
+    if value in TEXT_SIZES:
+        return TEXT_SIZES[value]
+    try:
+        return max(MIN_FONT_SIZE, int(value))
+    except ValueError:
+        sys.exit(f"ERROR: --text-size must be small, medium, large or a number (got '{value}')")
+
+
 def collect_inputs(path, recursive):
     """Return the list of video files to process.
 
@@ -757,7 +778,7 @@ def process(src, args, font_path, use_vidstab):
                     print(f"    exists, skipping: {out.name} (use --force to overwrite)")
                     continue
                 png = Path(tmp) / f"{style}_{position}.png"
-                render_overlay(text, style, position, args.safe_zone, font_path, png)
+                render_overlay(text, style, position, args.safe_zone, font_path, png, args.max_font)
                 burn_text(cache, png, out)
                 print(f"    wrote {out.name}")
 
@@ -778,6 +799,9 @@ def main():
                     help="where the text goes; give several to make each (default: center)")
     ap.add_argument("--safe-zone", default="strict", choices=list(SAFE_ZONES),
                     help="strict = TikTok ad-safe (default), organic = UI-only, off = none")
+    ap.add_argument("--text-size", default="large", metavar="SIZE",
+                    help="text size: small, medium or large (default), or a number of pixels "
+                         "such as 70. It is the biggest the text may be; long text still shrinks to fit")
     ap.add_argument("--text", help="override the text (single-file mode only)")
     ap.add_argument("--start", type=float, help="skip auto-detection: start at this second")
     ap.add_argument("--no-stabilize", action="store_true", help="trim only, no stabilization")
@@ -790,6 +814,7 @@ def main():
 
     ensure_ffmpeg()
     need_tool("ffmpeg"); need_tool("ffprobe")
+    args.max_font = parse_text_size(args.text_size)
     files = collect_inputs(args.input, args.recursive)
     if not files:
         sys.exit("No videos found.")
