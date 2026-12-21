@@ -200,7 +200,7 @@ Open `tiktok_text_videos.py`. The top of the file lists which function calls whi
 - **Stabilize** (`stabilize_vidstab` / `stabilize_opencv`): the camera path is measured, smoothed, and each frame is nudged to follow the smooth path, then zoomed slightly to hide the edges.
 - **Text** (`layout`, `render_overlay`, `burn_text`): the text is drawn once on a transparent PNG, then ffmpeg lays that PNG over the clip for the full 5.1 s.
 
-Settings you may want to change are at the top of the script: `DURATION`, `FPS`, `SAFE_ZONES`, `POSITION_CENTER_Y`, `FONT_CANDIDATES`.
+Settings you may want to change are at the top of the script: `DURATION`, `FPS`, `SAFE_ZONES`, `POSITION_CENTER_Y`, `FONT_CANDIDATES`, `LABEL_MERGE` (how aggressively the white block smooths out uneven line lengths: 1.0 = every line keeps its own width, 0.0 = a plain rectangle).
 
 ---
 
