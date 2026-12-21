@@ -11,7 +11,7 @@ For every input video the script will:
   4. strip the audio
   5. burn in text taken from the FILE NAME, in two styles:
         - white text with a black outline        ("white-outline")
-        - black text on a white rounded box      ("black-on-white")
+        - black text on a white rounded block      ("black-on-white")
   6. keep the text inside TikTok's safe zone so the app's buttons don't cover it
 
 Output files (one pair per clip, per position):
@@ -95,6 +95,19 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",   # Linux
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 ]
+
+# Largest font size (in pixels, on the 1080-wide canvas) the text may use for each
+# --text-size choice. The script still shrinks the text further if it won't fit
+# the safe zone, so these are ceilings, not exact sizes. "large" is the default.
+TEXT_SIZES = {"large": 112, "medium": 84, "small": 64}
+MIN_FONT_SIZE = 36        # never go smaller than this (unreadable on a phone)
+
+# black-on-white style: a line whose white strip is at least this fraction of the
+# widest line's strip is stretched to the full block width, so nearly-equal lines
+# form one clean straight edge. Only clearly shorter lines (like a short last
+# line) keep their own, narrower step. 1.0 = every line keeps its own width;
+# 0.0 = a plain rectangle behind everything.
+LABEL_MERGE = 0.80
 
 # The two text styles. The value is the word used in the output file name.
 STYLES = {
@@ -532,20 +545,21 @@ def balanced_wrap(draw, text, font, max_w, stroke):
     return wrap_lines(draw, text, font, hi, stroke)
 
 
-def layout(text, style, font_path, max_w, max_h):
+def layout(text, style, font_path, max_w, max_h, max_size=112):
     """Choose the biggest font size at which the text fits the allowed area.
 
-    Tries sizes from 112 px down to 36 px (in steps of 2). For each size it
+    Tries sizes from `max_size` px (the --text-size ceiling) down to 36 px
+    (in steps of 2). For each size it
     wraps the text and measures the block; the first size whose block fits
     within `max_w` x `max_h` wins. Style-specific spacing:
       * white-outline : an outline `stroke` thickness, tight line spacing
-      * black-on-white: horizontal padding inside each white box, taller lines
-                        so the boxes stack with the text vertically centred
+      * black-on-white: horizontal padding either side of each line, and taller
+                        lines so the text sits vertically centred in the white block
     Returns a dict describing the layout (font, size, lines, heights, ...).
     """
     probe_img = Image.new("RGBA", (10, 10))       # throwaway canvas just for measuring text
     d = ImageDraw.Draw(probe_img)
-    for size in range(112, 35, -2):
+    for size in range(max(max_size, MIN_FONT_SIZE), MIN_FONT_SIZE - 1, -2):
         font = ImageFont.truetype(font_path, size)
         if style == "white-outline":
             stroke = max(3, round(size * 0.11))   # outline grows with the font size
@@ -566,45 +580,108 @@ def layout(text, style, font_path, max_w, max_h):
                 lines=lines, height=height, block_pad_y=block_pad_y)
 
 
-def render_overlay(text, style, position, safe, font_path, out_png):
+def label_shape_alpha(line_widths, cx, top, line_h, radius):
+    """Build ONE connected white shape behind the whole text block (TikTok "label" look).
+
+    Returns a 1080x1920 uint8 array: 255 inside the shape,
+    0 outside, with smooth anti-aliased edges.
+
+    How it works, in plain terms:
+      1. Stack one rectangle per line (each as wide as its text + padding),
+         centred on `cx`, with no gaps between lines. Their union is a
+         "stepped" outline - wider and narrower lines make steps.
+      2. CLOSING (grow by `radius`, then shrink back) smooths the INNER corners
+         where one line meets a wider/narrower neighbour. Tiny steps simply
+         disappear, so nearly-equal lines merge into one straight edge.
+      3. OPENING (shrink by `radius`, then grow back) rounds the OUTER corners.
+    Growing/shrinking by a round amount is done with distance transforms
+    (OpenCV), which is fast and gives perfectly round corners. Everything is
+    drawn at 3x size and scaled down, which gives smooth (anti-aliased) edges.
+    """
+    S = 3                                                    # supersampling factor
+    margin = int(radius) + 6                                 # blank border so growing never hits the edge
+    max_w = max(line_widths)
+    x0 = int(round(cx - max_w / 2)) - margin                 # top-left of our working area (full-size px)
+    y0 = int(round(top)) - margin
+    wc = int(round(max_w)) + 2 * margin                      # working-area size (full-size px)
+    hc = int(round(line_h * len(line_widths))) + 2 * margin
+
+    # 1) union of one rectangle per line, drawn at 3x size
+    mask = np.zeros((hc * S, wc * S), np.uint8)
+    for i, bw in enumerate(line_widths):
+        xa = int(round((cx - bw / 2 - x0) * S)); xb = int(round((cx + bw / 2 - x0) * S))
+        ya = int(round((top + i * line_h - y0) * S)); yb = int(round((top + (i + 1) * line_h - y0) * S))
+        mask[ya:yb, xa:xb] = 255
+
+    r = radius * S
+
+    def grow(m):      # every pixel within r of the shape becomes part of it
+        dist_to_shape = cv2.distanceTransform(255 - m, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        return np.where(dist_to_shape <= r, 255, 0).astype(np.uint8)
+
+    def shrink(m):    # keep only pixels more than r away from the outside
+        dist_to_outside = cv2.distanceTransform(m, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        return np.where(dist_to_outside > r, 255, 0).astype(np.uint8)
+
+    mask = shrink(grow(mask))                                # closing: smooth inner corners
+    mask = grow(shrink(mask))                                # opening: round outer corners
+    alpha = cv2.resize(mask, (wc, hc), interpolation=cv2.INTER_AREA)   # back to normal size, smooth edges
+
+    # Copy the working area into a full-canvas array (clipped if it hangs off the canvas).
+    full = np.zeros((H, W), np.uint8)
+    fx0, fy0 = max(x0, 0), max(y0, 0)
+    fx1, fy1 = min(x0 + wc, W), min(y0 + hc, H)
+    full[fy0:fy1, fx0:fx1] = alpha[fy0 - y0:fy1 - y0, fx0 - x0:fx1 - x0]
+    return full
+
+
+def render_overlay(text, style, position, safe, font_path, out_png, max_size=112):
     """Draw the text onto a transparent 1080x1920 PNG and save it to `out_png`.
 
     1. Work out the allowed area from the safe zone (`safe`).
-    2. Use layout() to get font size + line breaks.
+    2. Use layout() to get font size + line breaks (`max_size` = biggest font allowed).
     3. Place the block vertically: aim its centre at the `position` preset
        (top / center / lower), then push it back inside the safe zone if needed.
     4. Draw each line, horizontally centred on the screen:
          white-outline  -> white letters with a black outline
-         black-on-white -> a white rounded box per line, black letters on top
+         black-on-white -> ONE white rounded block behind all the lines
+                           (see label_shape_alpha), black letters on top
     """
     z = SAFE_ZONES[safe]
     max_w = W - z["left"] - z["right"]                  # widest the text may be
     max_h = min(760, H - z["top"] - z["bottom"])        # tallest the text block may be
-    L = layout(text, style, font_path, max_w, max_h)
+    L = layout(text, style, font_path, max_w, max_h, max_size)
 
     # Vertical placement, clamped so the block stays inside the safe zone.
     cy = POSITION_CENTER_Y[position]
     top = cy - L["height"] // 2
     top = max(z["top"], min(top, H - z["bottom"] - L["height"]))
 
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))       # fully transparent canvas
-    d = ImageDraw.Draw(img)
     cx = W // 2                                         # centred on screen like the reference videos
     font, lh = L["font"], L["line_h"]
 
-    y = top + L["block_pad_y"]
-    for line in L["lines"]:
-        mid_y = y + lh / 2                              # vertical middle of this line
-        if style == "white-outline":
-            d.text((cx, mid_y), line, font=font, fill=(255, 255, 255, 255),
+    if style == "white-outline":
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))   # fully transparent canvas
+        d = ImageDraw.Draw(img)
+        y = top + L["block_pad_y"]
+        for line in L["lines"]:
+            d.text((cx, y + lh / 2), line, font=font, fill=(255, 255, 255, 255),
                    stroke_width=L["stroke"], stroke_fill=(0, 0, 0, 255), anchor="mm")
-        else:
-            tw = d.textlength(line, font=font)
-            bw = tw + 2 * L["pad_x"]                    # box width hugs this line's text
-            box = (cx - bw / 2, y, cx + bw / 2, y + lh)
-            d.rounded_rectangle(box, radius=round(L["size"] * 0.30), fill=(255, 255, 255, 255))
-            d.text((cx, mid_y), line, font=font, fill=(0, 0, 0, 255), anchor="mm")
-        y += lh
+            y += lh
+    else:
+        # black-on-white: ONE white shape behind the whole block, then black text on top.
+        probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+        widths = [probe.textlength(line, font=font) + 2 * L["pad_x"] for line in L["lines"]]
+        widest = max(widths)
+        widths = [widest if w >= LABEL_MERGE * widest else w for w in widths]   # merge near-equal lines
+        alpha = label_shape_alpha(widths, cx, top, lh, radius=L["size"] * 0.30)
+        img = Image.new("RGBA", (W, H), (255, 255, 255, 0))      # white everywhere...
+        img.putalpha(Image.fromarray(alpha))                     # ...visible only inside the shape
+        d = ImageDraw.Draw(img)
+        y = top
+        for line in L["lines"]:
+            d.text((cx, y + lh / 2), line, font=font, fill=(0, 0, 0, 255), anchor="mm")
+            y += lh
     img.save(out_png)
 
 
@@ -626,6 +703,20 @@ def burn_text(clip, overlay_png, out_path):
 # ============================================================================
 # MAIN PROGRAM
 # ============================================================================
+def parse_text_size(value):
+    """Turn the --text-size value into a maximum font size in pixels.
+
+    Accepts a name from TEXT_SIZES (small / medium / large) or a plain number
+    such as "70". Exits with a clear message for anything else.
+    """
+    if value in TEXT_SIZES:
+        return TEXT_SIZES[value]
+    try:
+        return max(MIN_FONT_SIZE, int(value))
+    except ValueError:
+        sys.exit(f"ERROR: --text-size must be small, medium, large or a number (got '{value}')")
+
+
 def collect_inputs(path, recursive):
     """Return the list of video files to process.
 
@@ -687,7 +778,7 @@ def process(src, args, font_path, use_vidstab):
                     print(f"    exists, skipping: {out.name} (use --force to overwrite)")
                     continue
                 png = Path(tmp) / f"{style}_{position}.png"
-                render_overlay(text, style, position, args.safe_zone, font_path, png)
+                render_overlay(text, style, position, args.safe_zone, font_path, png, args.max_font)
                 burn_text(cache, png, out)
                 print(f"    wrote {out.name}")
 
@@ -708,6 +799,9 @@ def main():
                     help="where the text goes; give several to make each (default: center)")
     ap.add_argument("--safe-zone", default="strict", choices=list(SAFE_ZONES),
                     help="strict = TikTok ad-safe (default), organic = UI-only, off = none")
+    ap.add_argument("--text-size", default="large", metavar="SIZE",
+                    help="text size: small, medium or large (default), or a number of pixels "
+                         "such as 70. It is the biggest the text may be; long text still shrinks to fit")
     ap.add_argument("--text", help="override the text (single-file mode only)")
     ap.add_argument("--start", type=float, help="skip auto-detection: start at this second")
     ap.add_argument("--no-stabilize", action="store_true", help="trim only, no stabilization")
@@ -720,6 +814,7 @@ def main():
 
     ensure_ffmpeg()
     need_tool("ffmpeg"); need_tool("ffprobe")
+    args.max_font = parse_text_size(args.text_size)
     files = collect_inputs(args.input, args.recursive)
     if not files:
         sys.exit("No videos found.")

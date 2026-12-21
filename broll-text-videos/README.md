@@ -143,6 +143,9 @@ Remakes are fast (seconds) because the trimmed, stabilized clip is saved in `<ou
 ### Other examples
 
 ```bash
+# smaller text (small / medium / large, or an exact pixel size like 70)
+python tiktok_text_videos.py ./broll --out ./finished --text-size small
+
 # set the text yourself instead of using the file name (single clip only)
 python tiktok_text_videos.py clip.mp4 --text "POV: you finally stopped overthinking?"
 
@@ -164,6 +167,7 @@ python tiktok_text_videos.py ./broll --font "/path/to/ProximaNova-Bold.ttf"
 | `--out FOLDER` | `tiktok_out` | Where finished videos (and the `.cache` folder) go |
 | `--position` | `center` | `center`, `top`, `lower`. Give several to make each, e.g. `--position top lower` |
 | `--safe-zone` | `strict` | `strict` = clear of TikTok's UI *and* ad areas. `organic` = only normal-post UI (more room). `off` = no limits |
+| `--text-size` | `large` | `small`, `medium` or `large`, or a number of pixels such as `70`. This is the **biggest** the text may be. Long text still shrinks to fit the safe zone, so the difference is clearest on short phrases |
 | `--text "..."` | file name | Replace the on-screen text (single file only) |
 | `--start SECONDS` | auto | Start the 5.1 s clip at this second instead of auto-detecting |
 | `--no-stabilize` | off | Trim and add text only |
@@ -200,7 +204,7 @@ Open `tiktok_text_videos.py`. The top of the file lists which function calls whi
 - **Stabilize** (`stabilize_vidstab` / `stabilize_opencv`): the camera path is measured, smoothed, and each frame is nudged to follow the smooth path, then zoomed slightly to hide the edges.
 - **Text** (`layout`, `render_overlay`, `burn_text`): the text is drawn once on a transparent PNG, then ffmpeg lays that PNG over the clip for the full 5.1 s.
 
-Settings you may want to change are at the top of the script: `DURATION`, `FPS`, `SAFE_ZONES`, `POSITION_CENTER_Y`, `FONT_CANDIDATES`.
+Settings you may want to change are at the top of the script: `DURATION`, `FPS`, `SAFE_ZONES`, `POSITION_CENTER_Y`, `FONT_CANDIDATES`, `LABEL_MERGE` (how aggressively the white block smooths out uneven line lengths: 1.0 = every line keeps its own width, 0.0 = a plain rectangle).
 
 ---
 
