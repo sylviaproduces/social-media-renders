@@ -64,11 +64,10 @@ Built for macOS, Windows and Linux. It was tested on Linux; the Mac and Windows 
 ```bash
 git clone https://github.com/sylviaproduces/social-media-renders.git
 cd social-media-renders
-git checkout add-inshot-videos   # only until this branch is merged into main
 cd inshot-videos
 ```
 
-Already cloned on another computer? Run `git pull` (and the `git checkout` line above) instead.
+Already cloned on another computer? Run `git pull` instead.
 
 ### 2. Get ffmpeg
 
