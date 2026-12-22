@@ -10,6 +10,7 @@ Keep these files together; the script finds the other two next to itself.
 | File | Purpose |
 |---|---|
 | `frames_videos.py` | the tool |
+| `update_labels.py` | adds every video in a directory to `labels.json` (see below) |
 | `labels.json` | label overrides, read automatically (see below) |
 | `Montserrat-Bold.ttf` | label font, so labels look identical on every machine |
 | `OFL-Montserrat.txt` | the font's license |
@@ -59,6 +60,21 @@ Each video's label comes from `labels.json` if it has an entry, otherwise from i
 - Keys are filenames without the extension. Matching ignores capitalization, treats `_`, `-` and spaces as the same, ignores a different `_v###` version number, and also accepts a key that appears inside exactly one filename (e.g. `preview-ao`).
 - Because this one file is shared between shots, entries for other shots are normal. Each run prints how many entries it used (`--verbose` lists the unused ones). The plan also prints `filename -> 'label'` for every video, so check that list.
 - Keep labels under about 15 characters. A 2-up label that reaches a platform's side buttons fails the safe-zone check and that video is skipped.
+
+### Filling labels.json automatically (`update_labels.py`)
+Instead of typing every filename into `labels.json`, point `update_labels.py` at the same directory you give `frames_videos.py`:
+```
+python3 update_labels.py /path/to/DIR            # PREVIEW: prints what would be added, changes nothing
+python3 update_labels.py /path/to/DIR --write    # saves the additions
+```
+- It finds videos the same way `frames_videos.py` does (recursive; hidden files, `._` copies and `frames_out` skipped), and it includes the `final/` subfolder, whose video gets the label "Final".
+- A video already covered by an existing entry is skipped, using the same matching as `frames_videos.py` (capitalization, `_` vs `-`, a different `_v###` version, or a unique partial key). A new version of a file you already labeled does not get a new line.
+- Each new entry's key is the filename without extension and its value is the default label (leading number and trailing `_v###` dropped, separators turned into spaces). Edit the values afterward.
+- Existing entries are never changed, reordered or removed, and entries for other shots are left alone. New entries are appended in filename order.
+- New labels too wide for the 2-up safe zones are flagged with `!!`, because `frames_videos.py` would skip those videos. Shorten them before rendering.
+- `--write` first saves a timestamped backup next to the file (`labels.json.bak-YYYYMMDD-HHMMSS`). The script stops without writing anything if `labels.json` is not valid JSON.
+- Running it twice is safe: the second run finds nothing to add.
+- `--labels PATH` updates a different file (created by `--write` if it doesn't exist yet). `--verbose` lists existing entries that matched no video in the directory.
 
 ## Running it
 ```

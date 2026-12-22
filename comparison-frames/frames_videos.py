@@ -201,16 +201,21 @@ class LabelMap:
         self.keys = {k: norm_key(k) for k in raw}
         self.used = set()
 
-    def get(self, stem):
-        """Return the override label for a video stem, or None."""
+    def find_key(self, stem):
+        """Return the labels.json KEY that applies to a video stem (or None), marking it as used."""
         n = norm_key(stem)
         for k, nk in self.keys.items():                       # 1. exact (normalized)
-            if nk == n: self.used.add(k); return self.raw[k]
+            if nk == n: self.used.add(k); return k
         for k, nk in self.keys.items():                       # 2. ignoring version
-            if strip_version(nk) == strip_version(n): self.used.add(k); return self.raw[k]
+            if strip_version(nk) == strip_version(n): self.used.add(k); return k
         hits = [k for k, nk in self.keys.items() if strip_version(nk) in strip_version(n)]
-        if len(hits) == 1: self.used.add(hits[0]); return self.raw[hits[0]]   # 3. unique substring
+        if len(hits) == 1: self.used.add(hits[0]); return hits[0]   # 3. unique substring
         return None
+
+    def get(self, stem):
+        """Return the override label for a video stem, or None."""
+        k = self.find_key(stem)
+        return None if k is None else self.raw[k]
 
     def report(self, src, verbose=False):
         """Print how many labels.json entries matched the videos given. labels.json is shared between shots, so entries

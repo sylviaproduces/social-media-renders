@@ -7,3 +7,4 @@ __pycache__/
 frames_out/
 *.mp4
 *.mov
+labels.json.bak-*
