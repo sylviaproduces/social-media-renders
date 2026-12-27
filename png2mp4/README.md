@@ -33,13 +33,14 @@ This makes `frames_share.mp4`, saved **next to** the frames folder.
 
 ## Frame names
 
-Every file must end in a number, with the same name before it:
+Frame files must end in a number, with the same name before it:
 
 ```
 shot_0001.png, shot_0002.png, shot_0003.png
 shot_0001.exr, shot_0002.exr, shot_0003.exr
 ```
 
+- PNG or EXR files without a number at the end are skipped, and the script lists them.
 - Numbering can start anywhere (0, 1, 1001...).
 - No numbers may be missing.
 - All frames must have the same size, bit depth and channels.
@@ -103,7 +104,7 @@ python3 png2mp4.py "path/to/frames" --fps 60 --make all --output-dir "path/to/vi
 | `ffmpeg not found` / `ffprobe not found` | Install FFmpeg, then open a new terminal |
 | `missing frame(s): 5-6` | Re-export those frames |
 | `More than one sequence in the folder` | Move each sequence into its own folder |
-| `No frame number at the end of: ...` | Rename or move that file |
+| `No numbered frames` | Rename your frames so each ends in a number |
 | `Two files have frame number ...` | Remove the duplicate |
 | `Inconsistent number padding` | Use one numbering style, e.g. all `0001` |
 | `Multi-part and deep EXRs are not supported` | Export single-part, flat EXRs |

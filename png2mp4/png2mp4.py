@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 from fractions import Fraction
 from pathlib import Path
@@ -22,8 +23,13 @@ DEFAULT_FPS = "24"
 # NTSC rates are fractions; typing the rounded number should give the exact one.
 NTSC_RATES = {"23.976": "24000/1001", "29.97": "30000/1001", "59.94": "60000/1001"}
 
-# How EXR (linear light) pixels are converted for viewing: FFmpeg's curve name.
-EXR_TRANSFERS = {"srgb": "iec61966_2_1", "rec709": "bt709", "none": None}
+# How EXR (linear light) pixels are converted for viewing: one formula per
+# --exr-transfer choice, taking and returning values from 0 to 1.
+EXR_TRANSFERS = {
+    "srgb": lambda v: v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055,
+    "rec709": lambda v: v * 4.5 if v < 0.018 else 1.099 * v ** 0.45 - 0.099,
+    "none": None,
+}
 
 # Names (lowercase, punctuation removed) under which apps may store a frame rate.
 FPS_KEYS = {"fps", "framerate", "framespersecond", "inputframerate",
@@ -236,6 +242,20 @@ def exr_fps(path):
     return None
 
 
+def write_curve(path, curve):
+    """Save a color curve as a .cube lookup table for FFmpeg's lut1d filter.
+
+    The script builds its own table because newer FFmpeg versions no longer
+    have a built-in EXR color option (apply_trc).
+    """
+    size = 65536
+    with path.open("w") as f:
+        f.write(f"LUT_1D_SIZE {size}\n")
+        for i in range(size):
+            value = curve(i / (size - 1))
+            f.write(f"{value:.8f} {value:.8f} {value:.8f}\n")
+
+
 def format_ranges(numbers):
     """Shorten a sorted list of frame numbers for error messages.
 
@@ -253,10 +273,11 @@ def find_sequence(folder, file_type=None, layer=None):
     """Find the frames in a folder and check they are safe to encode.
 
     file_type is "png", "exr" or None (detect). layer is an optional EXR layer
-    name. Stops with SequenceError if there are no frames, a name has no number at the
-    end, there is more than one sequence, numbers are duplicated or missing,
-    padding is inconsistent, a file is damaged, or any frame differs from the
-    first in size, bit depth or color type.
+    name. Files without a number at the end of the name are skipped and listed
+    on screen. Stops with SequenceError if there are no numbered frames, there
+    is more than one sequence, numbers are duplicated or missing, padding is
+    inconsistent, a file is damaged, or any frame differs from the first in
+    size, bit depth or channels.
 
     Returns (ffmpeg_pattern, first_number, frame_count, width, height,
     first_frame_path)."""
@@ -267,6 +288,13 @@ def find_sequence(folder, file_type=None, layer=None):
     if not files:
         raise SequenceError(f"No {' or '.join(w[1:].upper() for w in wanted)} "
                             f"files in {folder}")
+    pattern_end = re.compile(r"[0-9]+\.(?:png|exr)$", re.IGNORECASE)
+    skipped = sorted(p.name for p in files if not pattern_end.search(p.name))
+    files = [p for p in files if pattern_end.search(p.name)]
+    if skipped:
+        print(f"Skipped {len(skipped)} file(s) with no frame number: {', '.join(skipped)}")
+    if not files:
+        raise SequenceError(f"No numbered frames (like shot_0001) in {folder}")
     types = {p.suffix.lower()[1:] for p in files}
     if len(types) > 1:
         raise SequenceError("The folder has both PNG and EXR files. "
@@ -278,8 +306,6 @@ def find_sequence(folder, file_type=None, layer=None):
     frames, names = {}, set()
     for path in sorted(files):
         match = re.fullmatch(r"(.*?)([0-9]+)(\.(?:png|exr))", path.name, re.IGNORECASE)
-        if not match:
-            raise SequenceError(f"No frame number at the end of: {path.name}")
         prefix, digits, ext = match.groups()
         names.add((prefix, ext))
         number = int(digits)
@@ -337,16 +363,19 @@ def find_sequence(folder, file_type=None, layer=None):
     return pattern, start, len(frames), first[0], first[1], frames[start][0]
 
 
-def encode(pattern, start, count, fps, preset, output, input_options=()):
+def encode(pattern, start, count, fps, preset, output, input_options=(), curve=None):
     """Run FFmpeg to make one MP4 version of the sequence.
 
     preset is a key of PRESETS ("share", "master" or "edit"). The video is
     input_options are extra FFmpeg settings for reading the frames (used for
-    EXR color conversion and layers). The video is
+    EXR layers). curve is an EXR_TRANSFERS formula, or None to leave colors as
+    they are. The video is
     written to a temporary ".partial.mp4" file, its frame count is checked,
     and only then is it renamed to the final output name."""
     settings = PRESETS[preset]
     filters = ",".join([
+        # FFmpeg runs inside the folder holding curve.cube, so no path is needed.
+        *(["format=gbrpf32le", "lut1d=file=curve.cube"] if curve else []),
         # 4:2:0 needs even dimensions: add one black row/column instead of rescaling.
         *(["pad=ceil(iw/2)*2:ceil(ih/2)*2"] if settings["pix_fmt"] == "yuv420p" else []),
         # Convert RGB to YUV with the HD (BT.709) matrix and label it to match.
@@ -366,7 +395,10 @@ def encode(pattern, start, count, fps, preset, output, input_options=()):
         "-movflags", "+faststart", "-an", str(temp),
     ]
     try:
-        subprocess.run(command, check=True)
+        with tempfile.TemporaryDirectory() as work:
+            if curve:
+                write_curve(Path(work) / "curve.cube", curve)
+            subprocess.run(command, check=True, cwd=work)
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
              "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(temp)],
@@ -431,11 +463,9 @@ def main():
         if fps is None:
             fps = parse_fps(DEFAULT_FPS)
             source = "default: no frame rate in the file, use --fps to change it"
-        input_options = []
+        input_options, curve = [], None
         if is_exr:
             curve = EXR_TRANSFERS[args.exr_transfer]
-            if curve:
-                input_options += ["-apply_trc", curve]
             if args.layer:
                 input_options += ["-layer", args.layer]
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -444,7 +474,7 @@ def main():
         print(f"Frame rate: {float(fps):.3f} fps ({source})")
         for preset, output in outputs.items():
             print(f"\nMaking '{preset}' version...")
-            encode(pattern, start, count, fps, preset, output, input_options)
+            encode(pattern, start, count, fps, preset, output, input_options, curve)
             print(f"Saved: {output}")
     except (SequenceError, OSError) as error:
         sys.exit(f"Error: {error}")
