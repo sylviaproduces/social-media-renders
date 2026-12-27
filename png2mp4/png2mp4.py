@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Turn a numbered PNG sequence into one or more MP4 files (needs FFmpeg).
+"""Turn a numbered PNG or EXR sequence into MP4 files (needs FFmpeg).
 
 Examples:
   python png2mp4.py path/to/frames
   python png2mp4.py path/to/frames --fps 23.976 --make share edit
-  python png2mp4.py path/to/frames --fps 60 --make all --overwrite
+  python png2mp4.py path/to/frames --make all --overwrite
 """
 
 import argparse
@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import zlib
 from fractions import Fraction
 from pathlib import Path
 
@@ -20,6 +21,13 @@ DEFAULT_FPS = "24"
 
 # NTSC rates are fractions; typing the rounded number should give the exact one.
 NTSC_RATES = {"23.976": "24000/1001", "29.97": "30000/1001", "59.94": "60000/1001"}
+
+# How EXR (linear light) pixels are converted for viewing: FFmpeg's curve name.
+EXR_TRANSFERS = {"srgb": "iec61966_2_1", "rec709": "bt709", "none": None}
+
+# Names (lowercase, punctuation removed) under which apps may store a frame rate.
+FPS_KEYS = {"fps", "framerate", "framespersecond", "inputframerate",
+            "nukeinputframerate"}
 
 PRESETS = {
     "share": {  # plays almost everywhere
@@ -74,6 +82,160 @@ def png_info(path):
     return struct.unpack(">IIBB", head[16:26])
 
 
+def to_rate(value):
+    """Turn a frame rate stored in a file into a fraction, or None if unusable."""
+    try:
+        text = str(value).strip().lower().removesuffix("fps").strip()
+        if "/" not in text:
+            number = float(text)
+            # Snap rounded or float-stored NTSC values (23.98, 29.970029...).
+            for short, exact in NTSC_RATES.items():
+                if abs(number - float(Fraction(exact))) < 0.005:
+                    text = exact
+        return parse_fps(text)
+    except (ValueError, argparse.ArgumentTypeError):
+        return None
+
+
+def png_fps(path):
+    """Look for a frame rate in a PNG's text metadata (most PNGs have none).
+
+    Checks tEXt, zTXt and iTXt entries, including XMP. Returns None if not found.
+    """
+    with path.open("rb") as f:
+        f.seek(8)
+        while True:
+            header = f.read(8)
+            if len(header) < 8:
+                return None
+            length, kind = struct.unpack(">I4s", header)
+            if kind == b"IEND":
+                return None
+            if kind not in (b"tEXt", b"zTXt", b"iTXt"):
+                f.seek(length + 4, 1)  # skip the data and its checksum
+                continue
+            key, _, value = f.read(length).partition(b"\0")
+            f.seek(4, 1)
+            try:
+                if kind == b"zTXt":
+                    value = zlib.decompress(value[1:])
+                elif kind == b"iTXt":
+                    compressed = value[0]
+                    value = value[2:].split(b"\0", 2)[2]
+                    if compressed:
+                        value = zlib.decompress(value)
+            except (IndexError, zlib.error):
+                continue  # unreadable metadata is not a reason to stop
+            text = value.decode("utf-8", "replace")
+            name = re.sub(r"[^a-z]", "", key.decode("latin-1").lower())
+            xmp = re.search(r'videoFrameRate(?:="|>)\s*([0-9./]+)', text)
+            rate = to_rate(xmp.group(1)) if xmp else None
+            if name in FPS_KEYS:
+                rate = to_rate(text)
+            if rate:
+                return rate
+
+
+def exr_header(path):
+    """Read an EXR header.
+
+    Returns (info, attributes, header_size, tiled). info is (width, height,
+    channels) and is used to check that all frames match. attributes maps names
+    to (type, raw bytes).
+    """
+    def text(f):
+        """Read one zero-terminated name."""
+        out = bytearray()
+        while (char := f.read(1)) not in (b"\0", b""):
+            out += char
+        return out.decode("latin-1")
+
+    with path.open("rb") as f:
+        start = f.read(8)
+        if len(start) < 8 or start[:4] != b"\x76\x2f\x31\x01":
+            raise SequenceError(f"Not a valid EXR: {path.name}")
+        flags = struct.unpack("<I", start[4:])[0]
+        if flags & 0x1800:
+            raise SequenceError(f"Multi-part and deep EXRs are not supported: {path.name}. "
+                                "Export a single-part, flat EXR.")
+        attributes = {}
+        while name := text(f):
+            kind = text(f)
+            raw_size = f.read(4)
+            size = int.from_bytes(raw_size, "little")
+            data = f.read(size)
+            if len(raw_size) < 4 or len(data) < size:
+                raise SequenceError(f"EXR looks truncated: {path.name}")
+            attributes[name] = (kind, data)
+        header_size = f.tell()
+
+    try:
+        x1, y1, x2, y2 = struct.unpack("<4i", attributes["displayWindow"][1])
+        raw, channels, i = attributes["channels"][1], [], 0
+        while raw[i]:
+            end = raw.index(b"\0", i)
+            pixel_type = struct.unpack_from("<i", raw, end + 1)[0]
+            channels.append((raw[i:end].decode("latin-1"), pixel_type))
+            i = end + 17  # name terminator + 16 bytes of channel settings
+    except (KeyError, IndexError, ValueError, struct.error):
+        raise SequenceError(f"Damaged EXR header: {path.name}")
+    info = (x2 - x1 + 1, y2 - y1 + 1, tuple(channels))
+    return info, attributes, header_size, bool(flags & 0x200)
+
+
+def check_exr_complete(path):
+    """Stop if an EXR is cut off (FFmpeg can accept such a file without an error).
+
+    After the header, an EXR lists where each block of pixels starts. This
+    checks that every listed block is fully inside the file. For tiled files
+    with mipmaps, only the full-size tiles are checked.
+    """
+    _, attributes, header_size, tiled = exr_header(path)
+    try:
+        x1, y1, x2, y2 = struct.unpack("<4i", attributes["dataWindow"][1])
+        width, height = x2 - x1 + 1, y2 - y1 + 1
+        if tiled:
+            tile_w, tile_h = struct.unpack_from("<II", attributes["tiles"][1])
+            blocks = -(-width // tile_w) * -(-height // tile_h)
+            prefix = 20  # tile position (16 bytes) + data size (4 bytes)
+        else:
+            # Scanlines per block for each EXR compression type, 0 to 9.
+            lines = (1, 1, 1, 16, 32, 16, 32, 32, 32, 256)[attributes["compression"][1][0]]
+            blocks = -(-height // lines)
+            prefix = 8  # line number + data size
+        with path.open("rb") as f:
+            file_size = f.seek(0, 2)
+            f.seek(header_size)
+            offsets = struct.unpack(f"<{blocks}Q", f.read(blocks * 8))
+            for offset in offsets:
+                f.seek(offset + prefix - 4)
+                size = struct.unpack("<i", f.read(4))[0]
+                if offset < header_size or size < 0 or offset + prefix + size > file_size:
+                    raise ValueError
+    except (KeyError, IndexError, ValueError, ZeroDivisionError, OverflowError,
+            OSError, struct.error):
+        raise SequenceError(f"EXR looks truncated or still being written: {path.name}")
+
+
+def exr_fps(path):
+    """Return the frame rate stored in an EXR header, or None if there is none."""
+    for name, (kind, data) in exr_header(path)[1].items():
+        if re.sub(r"[^a-z]", "", name.lower()) not in FPS_KEYS:
+            continue
+        if kind == "rational" and len(data) == 8:
+            top, bottom = struct.unpack("<iI", data)
+            rate = to_rate(f"{top}/{bottom}")
+        elif kind in ("float", "int") and len(data) == 4:
+            rate = to_rate(struct.unpack("<f" if kind == "float" else "<i", data)[0])
+        elif kind == "string":
+            rate = to_rate(data.decode("latin-1"))
+        else:
+            rate = None
+        if rate:
+            return rate
+    return None
+
+
 def format_ranges(numbers):
     """Shorten a sorted list of frame numbers for error messages.
 
@@ -87,24 +249,35 @@ def format_ranges(numbers):
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
 
 
-def find_sequence(folder):
+def find_sequence(folder, file_type=None, layer=None):
     """Find the frames in a folder and check they are safe to encode.
 
-    Stops with SequenceError if there are no PNGs, a name has no number at the
+    file_type is "png", "exr" or None (detect). layer is an optional EXR layer
+    name. Stops with SequenceError if there are no frames, a name has no number at the
     end, there is more than one sequence, numbers are duplicated or missing,
     padding is inconsistent, a file is damaged, or any frame differs from the
     first in size, bit depth or color type.
 
-    Returns (ffmpeg_pattern, first_number, frame_count, width, height)."""
+    Returns (ffmpeg_pattern, first_number, frame_count, width, height,
+    first_frame_path)."""
     # Hidden files are skipped (macOS creates "._name.png" files on some drives).
+    wanted = [f".{file_type}"] if file_type else [".png", ".exr"]
     files = [p for p in folder.iterdir()
-             if p.is_file() and p.suffix.lower() == ".png" and not p.name.startswith(".")]
+             if p.is_file() and p.suffix.lower() in wanted and not p.name.startswith(".")]
     if not files:
-        raise SequenceError(f"No PNG files in {folder}")
+        raise SequenceError(f"No {' or '.join(w[1:].upper() for w in wanted)} "
+                            f"files in {folder}")
+    types = {p.suffix.lower()[1:] for p in files}
+    if len(types) > 1:
+        raise SequenceError("The folder has both PNG and EXR files. "
+                            "Choose one with --type png or --type exr.")
+    is_exr = types == {"exr"}
+    if layer and not is_exr:
+        raise SequenceError("--layer only works with EXR files")
 
     frames, names = {}, set()
     for path in sorted(files):
-        match = re.fullmatch(r"(.*?)([0-9]+)(\.png)", path.name, re.IGNORECASE)
+        match = re.fullmatch(r"(.*?)([0-9]+)(\.(?:png|exr))", path.name, re.IGNORECASE)
         if not match:
             raise SequenceError(f"No frame number at the end of: {path.name}")
         prefix, digits, ext = match.groups()
@@ -137,25 +310,39 @@ def find_sequence(folder):
         if digits != str(number).zfill(width_digits):
             raise SequenceError(f"Inconsistent number padding: {path.name}")
 
-    first = png_info(frames[start][0])
+    read_info = (lambda p: exr_header(p)[0]) if is_exr else png_info
+    first = read_info(frames[start][0])
+    if is_exr:
+        channels = {name for name, _ in first[2]}
+        wanted_channels = {f"{layer}.{c}" if layer else c for c in "RGB"}
+        if not wanted_channels <= channels:
+            layers = sorted({n.rsplit(".", 1)[0] for n in channels if "." in n})
+            raise SequenceError(
+                f"No R, G, B channels {'in layer ' + layer if layer else 'without a layer name'}. "
+                + (f"Use --layer with one of: {', '.join(layers)}" if layers
+                   else f"Channels found: {', '.join(sorted(channels))}"))
     for number in sorted(frames):
-        info = png_info(frames[number][0])
+        info = read_info(frames[number][0])
+        if is_exr:
+            check_exr_complete(frames[number][0])
         if info != first:
             raise SequenceError(
                 f"{frames[number][0].name} differs from the first frame "
-                f"(size, bit depth or color type: {info} vs {first})")
+                f"(size, bit depth or channels: {info} vs {first})")
 
     number_format = f"%0{width_digits}d" if width_digits else "%d"
     # A literal % in a folder or file name must be doubled for FFmpeg.
     pattern = (str(folder).replace("%", "%%") + "/" + prefix.replace("%", "%%")
                + number_format + ext)
-    return pattern, start, len(frames), first[0], first[1]
+    return pattern, start, len(frames), first[0], first[1], frames[start][0]
 
 
-def encode(pattern, start, count, fps, preset, output):
+def encode(pattern, start, count, fps, preset, output, input_options=()):
     """Run FFmpeg to make one MP4 version of the sequence.
 
     preset is a key of PRESETS ("share", "master" or "edit"). The video is
+    input_options are extra FFmpeg settings for reading the frames (used for
+    EXR color conversion and layers). The video is
     written to a temporary ".partial.mp4" file, its frame count is checked,
     and only then is it renamed to the final output name."""
     settings = PRESETS[preset]
@@ -171,6 +358,7 @@ def encode(pattern, start, count, fps, preset, output):
     temp = output.with_name(output.stem + ".partial.mp4")
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-xerror",
+        *input_options,
         "-f", "image2", "-framerate", str(fps), "-start_number", str(start),
         "-i", pattern,
         "-frames:v", str(count), "-vf", filters,
@@ -196,12 +384,19 @@ def main():
 
     This is where the script starts. Errors are shown as short messages."""
     parser = argparse.ArgumentParser(
-        description="Turn a numbered PNG sequence into MP4.",
+        description="Turn a numbered PNG or EXR sequence into MP4.",
         epilog=__doc__.split("\n", 1)[1],
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("folder", type=Path, help="folder containing the PNG frames")
-    parser.add_argument("--fps", type=parse_fps, default=parse_fps(DEFAULT_FPS),
-                        help=f"frame rate, e.g. 23.976, 30, 60 (default {DEFAULT_FPS})")
+    parser.add_argument("folder", type=Path, help="folder containing the PNG or EXR frames")
+    parser.add_argument("--fps", type=parse_fps,
+                        help="frame rate, e.g. 23.976, 30, 60 (default: read from the "
+                             f"first frame, otherwise {DEFAULT_FPS})")
+    parser.add_argument("--type", choices=["png", "exr"],
+                        help="which files to use if the folder has both")
+    parser.add_argument("--exr-transfer", choices=EXR_TRANSFERS, default="srgb",
+                        help="color conversion for linear EXRs (default: srgb); "
+                             "'none' if the EXRs are already display-ready")
+    parser.add_argument("--layer", help="EXR layer to use, e.g. beauty")
     parser.add_argument("--make", nargs="+", choices=[*PRESETS, "all"], default=["share"],
                         help="which version(s) to make (default: share)")
     parser.add_argument("--output-dir", type=Path,
@@ -227,13 +422,29 @@ def main():
         if existing and not args.overwrite:
             raise SequenceError(f"Already exists: {', '.join(existing)} "
                                 "(use --overwrite to replace)")
-        pattern, start, count, width, height = find_sequence(folder)
+        pattern, start, count, width, height, first = find_sequence(
+            folder, args.type, args.layer)
+        is_exr = first.suffix.lower() == ".exr"
+        fps, source = args.fps, "from --fps"
+        if fps is None:
+            fps, source = (exr_fps if is_exr else png_fps)(first), f"read from {first.name}"
+        if fps is None:
+            fps = parse_fps(DEFAULT_FPS)
+            source = "default: no frame rate in the file, use --fps to change it"
+        input_options = []
+        if is_exr:
+            curve = EXR_TRANSFERS[args.exr_transfer]
+            if curve:
+                input_options += ["-apply_trc", curve]
+            if args.layer:
+                input_options += ["-layer", args.layer]
         output_dir.mkdir(parents=True, exist_ok=True)
-        print(f"{count} frames, {width}x{height}, {float(args.fps):.3f} fps, "
-              f"{float(count / args.fps):.2f} s")
+        print(f"{count} {'EXR' if is_exr else 'PNG'} frames, {width}x{height}, "
+              f"{float(count / fps):.2f} s")
+        print(f"Frame rate: {float(fps):.3f} fps ({source})")
         for preset, output in outputs.items():
             print(f"\nMaking '{preset}' version...")
-            encode(pattern, start, count, args.fps, preset, output)
+            encode(pattern, start, count, fps, preset, output, input_options)
             print(f"Saved: {output}")
     except (SequenceError, OSError) as error:
         sys.exit(f"Error: {error}")
